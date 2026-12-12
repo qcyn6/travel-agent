@@ -10,6 +10,7 @@ from backend.api.attractions import router as attractions_router
 from backend.api.admin import router as admin_router
 from backend.api.auth import router as auth_router
 from backend.api.conversations import router as conversations_router
+from backend.api.plan_photos import router as plan_photos_router
 from backend.api.general_conversations import router as general_conversations_router
 from backend.api.knowledge import router as knowledge_router
 from backend.api.planning import router as planning_router
@@ -68,6 +69,7 @@ def create_app(*, initialize_database: bool = True) -> FastAPI:
         expose_headers=["X-Conversation-Id", "X-Planning-Job-Id", "X-Request-Id"],
     )
     created_app.include_router(conversations_router)
+    created_app.include_router(plan_photos_router)
     created_app.include_router(general_conversations_router)
     created_app.include_router(auth_router)
     created_app.include_router(admin_router)

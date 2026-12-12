@@ -119,7 +119,7 @@ watch(
         :class="message.role"
       >
         <div v-if="message.role === 'assistant'" class="avatar">山</div>
-        <div class="message-body">
+        <div class="message-body" :class="{ 'message-body--with-card': cardsForMessage(message.card).length > 0 }">
           <div class="message-bubble">
             <template v-if="message.streaming && !message.content"><span class="streaming-label">{{ message.progress || '正在生成回复' }}</span><span class="typing-dots"><i></i><i></i><i></i></span></template>
             <template v-else>{{ message.content }}<span v-if="message.streaming" class="typing-caret"></span></template>

@@ -123,8 +123,10 @@ class RequirementDraftPatch(BaseModel):
         le=MAX_TRAVEL_DAYS,
         description=f"单次规划支持 1～{MAX_TRAVEL_DAYS} 天",
     )
-    interests: list[str] | None = None
-    preference_text: str | None = None
+    interests: list[str] | None = Field(default=None,
+        description="兴趣类型，使用数据库已有标签；不要混入轻松、紧凑等节奏描述")
+    preference_text: str | None = Field(default=None,
+        description="用户明确表达的游玩节奏或体验方式；不能把兴趣主题当成玩法偏好")
     travel_scope: TravelScope | None = None
     start_date: date | None = None
     daily_start_time: str | None = None

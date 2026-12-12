@@ -163,9 +163,11 @@ class ConversationService:
         if ready:
             options = ["确认生成计划"]
         elif next_field in prepared.missing:
-            options = self.suggestions_for([next_field], current)
+            options = (turn.interest_options()[:6] if next_field == "preferences"
+                       else self.suggestions_for([next_field], current))
         elif not answered and prepared.missing:
-            options = self.suggestions_for(prepared.missing[:1], current)
+            options = (turn.interest_options()[:6] if prepared.missing[0] == "preferences"
+                       else self.suggestions_for(prepared.missing[:1], current))
         else:
             options = []
         return conversation, reply, options, prepared
@@ -673,7 +675,7 @@ class ConversationService:
         if missing[0] == "days":
             return ConversationService._day_suggestions(requirement)
         if missing[0] == "preferences":
-            return ["自然风光", "历史文化", "古城", "摄影", "美食", "休闲慢游"]
+            return ["自然", "历史文化", "古城", "摄影", "美食", "休闲"]
         if missing[0] == "preference_text":
             return [
                 "节奏轻松，不赶时间",

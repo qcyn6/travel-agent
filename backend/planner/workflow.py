@@ -6,6 +6,7 @@ from inspect import Parameter, isawaitable, signature
 from backend.attractions.dedupe import dedupe_attractions, normalize_attraction_name
 from backend.destination import DestinationPlanner, DestinationPlanningError, DestinationResolver
 from backend.degradation import collect_degradation_notices
+from backend.models.retrieval import HybridSearchResult
 from backend.models.travel_plan import AttractionStop, TravelDay, TravelPlan, TravelPlanResponse
 from backend.models.requirement import MAX_SINGLE_CITY_DAYS
 from backend.planner.city import CityPlanningError, deduplicate_city_plan
@@ -16,6 +17,23 @@ from backend.plan_overview import synchronize_plan_overviews
 
 _CITY_PLANNING_CONCURRENCY = 3
 logger = logging.getLogger(__name__)
+
+
+def _attraction_stop(candidate: HybridSearchResult, *, image_url: str | None = None) -> AttractionStop:
+    return AttractionStop(
+        poi_id=candidate.poi_id,
+        name=candidate.name,
+        city=candidate.city,
+        category=candidate.category,
+        description=candidate.description,
+        image_url=image_url,
+        longitude=candidate.longitude,
+        latitude=candidate.latitude,
+        visit_duration_minutes=candidate.visit_duration_minutes,
+        opening_hours_weekly=candidate.opening_hours_weekly,
+        opening_hours_today=candidate.opening_hours_today,
+        opening_hours_status=candidate.opening_hours_status,
+    )
 
 
 class TravelPlanningWorkflow:
@@ -545,19 +563,9 @@ class TravelPlanningWorkflow:
                         city_day=day.day,
                         date=day_date,
                         attractions=[
-                            AttractionStop(
-                                poi_id=attractions_by_name[name].poi_id,
-                                name=name,
-                                city=attractions_by_name[name].city,
-                                category=attractions_by_name[name].category,
-                                description=attractions_by_name[name].description,
+                            _attraction_stop(
+                                attractions_by_name[name],
                                 image_url=image_urls_by_poi.get(attractions_by_name[name].poi_id),
-                                longitude=attractions_by_name[name].longitude,
-                                latitude=attractions_by_name[name].latitude,
-                                visit_duration_minutes=attractions_by_name[name].visit_duration_minutes,
-                                opening_hours_weekly=attractions_by_name[name].opening_hours_weekly,
-                                opening_hours_today=attractions_by_name[name].opening_hours_today,
-                                opening_hours_status=attractions_by_name[name].opening_hours_status,
                             )
                             for name in day.attractions
                         ],
@@ -676,7 +684,8 @@ class TravelPlanningWorkflow:
         await self._emit(progress, "schedule", "正在生成每日时间表", "running")
         scheduled_days = []
         previous_day = None
-        for day in plan.itinerary:
+        for index, original_day in enumerate(plan.itinerary):
+            day = original_day
             if (
                 previous_day is not None
                 and previous_day.city_adcode == day.city_adcode
@@ -711,22 +720,40 @@ class TravelPlanningWorkflow:
                 "day_start_time": requirement.daily_start_time,
                 "day_end_time": requirement.daily_end_time,
             }
-            if day.start_hotel_route is not None:
-                # The overnight transfer now consumes today's time window. If
-                # it displaces the final sightseeing stop, trim the suffix and
-                # subsequently reselect the nearby hotel from the new final
-                # attraction.
-                scheduled = self.schedule_builder.build_day(day, **schedule_kwargs)
-            elif has_precomputed_routes:
-                scheduled = self.schedule_builder.build_day_exact(
+            schedule = (
+                self.schedule_builder.build_day_exact
+                if has_precomputed_routes else self.schedule_builder.build_day
+            )
+            try:
+                scheduled = schedule(day, **schedule_kwargs)
+            except ValueError:
+                scheduled = None
+
+            if scheduled is None or len(scheduled.attractions) < len(original_day.attractions):
+                # Keep earlier scheduled stops and reserve the original stops
+                # of later days so a replacement cannot duplicate them.
+                occupied = {
+                    stop.poi_id
+                    for other_day in [*scheduled_days, *plan.itinerary[index:]]
+                    for stop in other_day.attractions
+                }
+                alternatives = [
+                    _attraction_stop(candidate)
+                    for candidate in plan.replacement_candidates_by_city.get(day.city, [])
+                    if candidate.city == day.city and candidate.poi_id not in occupied
+                ]
+                scheduled = await self._fill_day_schedule(
                     day,
-                    **schedule_kwargs,
+                    scheduled=scheduled,
+                    alternatives=alternatives,
+                    target_count=len(original_day.attractions),
+                    requirement=requirement,
                 )
-            else:
-                scheduled = self.schedule_builder.build_day(day, **schedule_kwargs)
+            if scheduled is None:
+                raise ValueError(f"第 {day.day} 天在所选时间段内没有可安排的景点，请调整游玩时间")
 
             if (
-                scheduled.attractions[-1].poi_id != day.attractions[-1].poi_id
+                scheduled.attractions[-1].poi_id != original_day.attractions[-1].poi_id
                 and self.hotel_enrichment_service is not None
             ):
                 enrich_day = getattr(self.hotel_enrichment_service, "enrich_day", None)
@@ -740,6 +767,72 @@ class TravelPlanningWorkflow:
             previous_day = scheduled
         await self._emit(progress, "schedule", "每日时间表已生成", "completed")
         return plan.model_copy(update={"itinerary": scheduled_days})
+
+    async def _fill_day_schedule(
+        self,
+        day: TravelDay,
+        *,
+        scheduled: TravelDay | None,
+        alternatives: list[AttractionStop],
+        target_count: int,
+        requirement,
+    ) -> TravelDay | None:
+        """Try the next original stop, then unused city candidates, in order."""
+        accepted = scheduled.attractions if scheduled is not None else []
+        if scheduled is not None and (
+            (scheduled.start_hotel is not None and scheduled.start_hotel_route is None)
+            or (scheduled.schedule is not None and scheduled.schedule.status == "incomplete")
+        ):
+            # A missing earlier transfer duration makes a new stop's arrival unknown.
+            return scheduled
+
+        available_routes = {
+            (route.origin_poi_id, route.destination_poi_id): route
+            for route in day.routes
+        }
+        start_route = day.start_hotel_route
+        if start_route is not None:
+            available_routes[(start_route.origin_poi_id, start_route.destination_poi_id)] = start_route
+        resolve_segment = getattr(self.route_enrichment_service, "resolve_segment", None)
+        pending = day.attractions[len(accepted):] + alternatives
+        for stop in pending:
+            if len(accepted) >= target_count:
+                break
+            origin = accepted[-1] if accepted else day.start_hotel
+            route = None
+            if origin is not None:
+                key = (origin.poi_id, stop.poi_id)
+                if key not in available_routes and callable(resolve_segment):
+                    try:
+                        available_routes[key] = await resolve_segment(
+                            origin,
+                            stop,
+                            requested_mode=requirement.transport_mode,
+                            city_adcode=day.city_adcode,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "景点补位路线查询失败：%s -> %s，%s",
+                            origin.poi_id, stop.poi_id, type(exc).__name__,
+                        )
+                        continue
+                route = available_routes.get(key)
+                if route is None or route.duration_min is None:
+                    continue
+
+            trial = day.model_copy(update={
+                "attractions": [*accepted, stop],
+                "routes": [*scheduled.routes, route] if scheduled else [],
+                "start_hotel_route": scheduled.start_hotel_route if scheduled else route,
+            })
+            fitted = self.schedule_builder.try_build_day_exact(
+                trial,
+                day_start_time=requirement.daily_start_time,
+                day_end_time=requirement.daily_end_time,
+            )
+            if fitted is not None:
+                scheduled, accepted = fitted, fitted.attractions
+        return scheduled
 
     async def _evaluate_and_finalize(
         self,

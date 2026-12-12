@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from itertools import permutations
 import math
 from typing import Iterable
 
@@ -24,7 +23,6 @@ PREFERENCE_WEIGHT = 0.4
 DISTANCE_WEIGHT = 0.6
 DEFAULT_DAY_START = "08:00"
 DEFAULT_DAY_END = "21:00"
-_EXACT_ROUTE_ORDER_MAX_STOPS = 8
 
 
 class DynamicSchedulingError(ValueError):
@@ -153,7 +151,6 @@ class DynamicCityScheduler:
         day_end_time: str = DEFAULT_DAY_END,
         preference_weight: float = PREFERENCE_WEIGHT,
         distance_weight: float = DISTANCE_WEIGHT,
-        optimize_day_order: bool = True,
     ):
         self.meal_minutes = max(0, int(meal_minutes))
         self.buffer_minutes = max(0, int(buffer_minutes))
@@ -167,10 +164,6 @@ class DynamicCityScheduler:
             raise ValueError("至少需要一个非零评分权重")
         self.preference_weight = float(preference_weight)
         self.distance_weight = float(distance_weight)
-        # Retain this constructor option for callers built against the former
-        # implementation.  The production rule is now always one continuous
-        # preference/distance chain rather than a separate per-day optimizer.
-        self.optimize_day_order = bool(optimize_day_order)
 
     def plan(
         self,
@@ -777,80 +770,6 @@ def _candidate_stop(candidate: PlanningCandidate) -> AttractionStop:
         opening_hours_today=candidate.opening_hours_today,
         opening_hours_status=candidate.opening_hours_status,
     )
-
-
-def _optimize_day_route_order(
-    candidates: list[PlanningCandidate],
-) -> list[PlanningCandidate]:
-    """Minimize one day's local Haversine path without external API calls.
-
-    Daily plans normally contain three to five stops, so exact permutation is
-    both clearer and faster than introducing a general TSP dependency. A
-    bounded nearest-neighbour fallback prevents factorial work if unusually
-    short visit durations ever produce a much larger day.
-    """
-
-    if len(candidates) < 3:
-        return list(candidates)
-    original_index = {
-        candidate.poi_id: index for index, candidate in enumerate(candidates)
-    }
-    distance_matrix: dict[tuple[str, str], float | None] = {}
-    for origin in candidates:
-        for destination in candidates:
-            if origin.poi_id == destination.poi_id:
-                continue
-            distance_matrix[(origin.poi_id, destination.poi_id)] = haversine_distance_m(
-                origin.longitude,
-                origin.latitude,
-                destination.longitude,
-                destination.latitude,
-            )
-
-    def edge_distance(origin: PlanningCandidate, destination: PlanningCandidate) -> float:
-        distance = distance_matrix.get((origin.poi_id, destination.poi_id))
-        return math.inf if distance is None else distance
-
-    def objective(order: tuple[PlanningCandidate, ...] | list[PlanningCandidate]):
-        total_distance = 0.0
-        for origin, destination in zip(order, order[1:]):
-            distance = edge_distance(origin, destination)
-            if not math.isfinite(distance):
-                return (math.inf, 0.0, ())
-            total_distance += distance
-        # A path and its reverse have the same distance. Prefer the endpoint
-        # with the stronger preference as the first stop, then stay stable.
-        return (
-            total_distance,
-            -float(getattr(order[0], "preference_score", 0.0) or 0.0),
-            tuple(original_index[item.poi_id] for item in order),
-        )
-
-    if len(candidates) <= _EXACT_ROUTE_ORDER_MAX_STOPS:
-        best = min(permutations(candidates), key=objective)
-        if math.isfinite(objective(best)[0]):
-            return list(best)
-        return list(candidates)
-
-    possible_orders: list[list[PlanningCandidate]] = []
-    for start in candidates:
-        order = [start]
-        remaining = [item for item in candidates if item.poi_id != start.poi_id]
-        while remaining:
-            current = order[-1]
-            next_candidate = min(
-                remaining,
-                key=lambda item: (
-                    edge_distance(current, item),
-                    -float(getattr(item, "preference_score", 0.0) or 0.0),
-                    original_index[item.poi_id],
-                ),
-            )
-            order.append(next_candidate)
-            remaining.remove(next_candidate)
-        possible_orders.append(order)
-    best = min(possible_orders, key=objective)
-    return best if math.isfinite(objective(best)[0]) else list(candidates)
 
 
 def _trial_day(

@@ -18,7 +18,6 @@ import type {
   RequirementDraft,
   RouteChatCard,
   SingleChatToolCard,
-  SavedTravelPlan,
   TravelPlanResponse,
 } from '../types'
 
@@ -231,11 +230,12 @@ export const usePlanningStore = defineStore('planning', () => {
     }
   }
 
-  async function restorePlan(conversation: Conversation, options: { preferServer?: boolean } = {}) {
+  async function restorePlan(conversation: Conversation) {
     plan.value = null
     stage.value = 'chat'
-    const cached = sessionStorage.getItem(`travel_plan_${conversation.id}`)
-    if (cached && !options.preferServer) {
+    const cacheKey = `travel_plan_${conversation.id}`
+    const cached = conversation.status === 'completed' ? null : sessionStorage.getItem(cacheKey)
+    if (cached) {
       try {
         const cachedPlan = JSON.parse(cached) as TravelPlanResponse
         if (isPlanCompatible(cachedPlan, conversation)) {
@@ -243,26 +243,24 @@ export const usePlanningStore = defineStore('planning', () => {
           stage.value = 'plan'
           return
         }
-        sessionStorage.removeItem(`travel_plan_${conversation.id}`)
+        sessionStorage.removeItem(cacheKey)
       } catch {
-        sessionStorage.removeItem(`travel_plan_${conversation.id}`)
+        sessionStorage.removeItem(cacheKey)
       }
     }
     if (conversation.status !== 'completed') return
     try {
-      const savedPlans: SavedTravelPlan[] = await conversationApi.listPlans(conversation.id)
-      const latest = savedPlans.find((savedPlan) =>
-        isPlanCompatible(
-          { requirement: savedPlan.requirement, plan: savedPlan.plan },
-          conversation,
-        ),
-      )
-      if (!latest) return
+      // Completed plans use their saved snapshot. The editable draft may
+      // have dropped an expired date or other legacy input.
+      const [latest] = await conversationApi.listPlans(conversation.id)
+      if (!latest) {
+        error.value = '该会话没有已保存的旅游方案。'
+        return
+      }
       plan.value = { requirement: latest.requirement, plan: latest.plan }
-      sessionStorage.setItem(`travel_plan_${conversation.id}`, JSON.stringify(plan.value))
-      stage.value = 'plan'
-    } catch {
-      // A missing saved plan should fall back to the conversation view.
+      showPlan()
+    } catch (caught) {
+      error.value = `暂时无法打开旅游方案：${readableError(caught)}`
     }
   }
 
@@ -289,7 +287,7 @@ export const usePlanningStore = defineStore('planning', () => {
       await resumePlanning()
       return
     }
-    await restorePlan(conversation, { preferServer: conversation.status === 'completed' })
+    await restorePlan(conversation)
     if (view === 'chat') stage.value = 'chat'
   }
 
@@ -468,9 +466,14 @@ export const usePlanningStore = defineStore('planning', () => {
   ) {
     if (conversationLoading.value || sending.value || stage.value === 'planning') return
     if (id === conversationId.value && mode === conversationMode.value) {
-      if (view === 'plan') showPlan()
-      else backToChat()
-      return
+      if (view === 'chat') {
+        backToChat()
+        return
+      }
+      if (plan.value) {
+        showPlan()
+        return
+      }
     }
     conversationLoading.value = true
     error.value = ''
@@ -630,7 +633,7 @@ export const usePlanningStore = defineStore('planning', () => {
       const current = await conversationApi.get(conversationId.value)
       if (current.status === 'completed') {
         applyConversation(current)
-        await restorePlan(current, { preferServer: true })
+        await restorePlan(current)
         if (!plan.value) {
           planningNeedsReplay = true
           stage.value = 'planning'
@@ -674,11 +677,13 @@ export const usePlanningStore = defineStore('planning', () => {
         && item.route.origin_poi_id === route.origin_poi_id
         && item.route.destination_poi_id === route.destination_poi_id
       ))
-      if (routeIndex >= 0) cards[routeIndex] = card
-      else cards.push(card)
+      if (routeIndex < 0) return
+      cards[routeIndex] = card
       message.card = { type: 'collection', cards }
-    } else {
+    } else if (message.card?.type === 'route') {
       message.card = card
+    } else {
+      return
     }
     const conversation = conversationId.value
     const sequenceNumber = message.sequence_number ?? index + 1

@@ -5,7 +5,6 @@ from backend.rag.embedding import (
 )
 from backend.rag.service import VectorRetrievalService
 from backend.rag.hybrid import HybridRetrievalService
-from backend.rag.interest import rank_interest_matches
 from backend.rag.knowledge_service import KnowledgeRetrievalService
 from backend.rag.knowledge_source import (
     KnowledgeChunk,
@@ -26,6 +25,5 @@ __all__ = [
     "KnowledgeSourceError",
     "TravelGuideKnowledgeSource",
     "OpenAICompatibleEmbeddingClient",
-    "rank_interest_matches",
     "VectorRetrievalService",
 ]

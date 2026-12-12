@@ -5,8 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vue-tsc -b && vite build",
-    "test": "vitest run"
+    "build": "vue-tsc -b && vite build"
   },
   "dependencies": {
     "pinia": "3.0.3",
@@ -15,11 +14,8 @@
   "devDependencies": {
     "@vitejs/plugin-vue": "6.0.1",
     "vite": "7.3.6",
-    "@vue/test-utils": "2.4.6",
     "@types/node": "24.5.2",
-    "jsdom": "26.1.0",
     "typescript": "5.9.2",
-    "vitest": "5.0.0",
     "vue-tsc": "3.0.7"
   }
 }

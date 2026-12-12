@@ -8,29 +8,6 @@ import jieba
 from backend.models.retrieval import AttractionDocument
 
 
-_EXPANSIONS = {
-    "拍照": ("摄影", "取景"),
-    "摄影": ("拍照", "取景"),
-    "轻松": ("休闲", "慢游", "慢节奏"),
-    "休闲": ("轻松", "慢游", "慢节奏"),
-    "散步": ("漫步", "步行", "步行游览"),
-    "历史文化": ("历史", "文化", "人文", "遗址"),
-    "古城": ("古镇", "历史", "文化", "遗址"),
-}
-
-
-def build_preference_query(interests: list[str], preference_text: str | None) -> str:
-    parts = [item.strip() for item in interests if item.strip()]
-    if preference_text and preference_text.strip():
-        parts.append(preference_text.strip())
-    original = " ".join(parts)
-    expanded = list(parts)
-    for keyword, synonyms in _EXPANSIONS.items():
-        if keyword in original:
-            expanded.extend(synonyms)
-    return " ".join(dict.fromkeys(expanded))
-
-
 def tokenize(text: str) -> list[str]:
     normalized = re.sub(r"[^\w\u4e00-\u9fff]+", " ", text.lower())
     return [token.strip() for token in jieba.lcut(normalized) if token.strip()]

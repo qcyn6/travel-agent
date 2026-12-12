@@ -11,7 +11,6 @@ from backend.models.itinerary import CityPlan
 from backend.observability import observe_external_request
 from backend.models.requirement import TravelRequirement
 from backend.models.planning import PlanningCandidate
-from backend.planner.dynamic_scheduler import dynamic_city_plan
 
 
 class CityPlanningError(RuntimeError):
@@ -128,22 +127,6 @@ class DeepSeekCityPlanner:
                 continue
             return response
         raise CityPlanningError("DeepSeek 城市规划网络请求失败")
-
-
-def deterministic_city_plan(
-    *,
-    city_stay: CityStay,
-    requirement: TravelRequirement,
-    candidates: list[PlanningCandidate],
-) -> CityPlan:
-    try:
-        return dynamic_city_plan(
-            city_stay=city_stay,
-            requirement=requirement,
-            candidates=dedupe_attractions(candidates),
-        ).city_plan
-    except ValueError as exc:
-        raise CityPlanningError(str(exc)) from exc
 
 
 def deduplicate_city_plan(*, plan: CityPlan, candidates: list[PlanningCandidate]) -> CityPlan:

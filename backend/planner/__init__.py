@@ -2,7 +2,6 @@ from backend.planner.city import (
     CityPlanningError,
     DeepSeekCityPlanner,
     deduplicate_city_plan,
-    deterministic_city_plan,
 )
 from backend.planner.contracts import CityPlanningAlgorithm
 from backend.planner.service import CityPlanningService, RouteAwareCityPlanningResult
@@ -16,9 +15,7 @@ from backend.planner.attraction_photos import (
     build_attraction_photo_service,
 )
 from backend.planner.langchain_agents import (
-    LangChainCityNarrationAgent,
     LangChainItineraryEnhancementAgent,
-    LangChainPlanReviewAgent,
     PlanReviewResult,
 )
 from backend.planner.dynamic_scheduler import (
@@ -47,9 +44,7 @@ __all__ = [
     "build_attraction_description_service",
     "AmapAttractionPhotoService",
     "build_attraction_photo_service",
-    "LangChainCityNarrationAgent",
     "LangChainItineraryEnhancementAgent",
-    "LangChainPlanReviewAgent",
     "PlanReviewResult",
     "DynamicCityScheduler",
     "DynamicPlanningResult",
@@ -67,5 +62,4 @@ __all__ = [
     "TravelPlanningGraph",
     "TravelPlanningGraphState",
     "PlanningState",
-    "deterministic_city_plan",
 ]

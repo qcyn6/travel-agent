@@ -22,8 +22,15 @@ class SecretFilter(logging.Filter):
         self.settings = settings
 
     def filter(self, record):
-        record.msg = redact_secrets(record.getMessage(), self.settings)
-        record.args = ()
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) == 5:
+            # Uvicorn's access formatter needs its five structured arguments.
+            # Scrub strings without destroying the tuple or numeric status.
+            record.msg = redact_secrets(record.msg, self.settings)
+            record.args = tuple(redact_secrets(value, self.settings) if isinstance(value, str) else value
+                                for value in record.args)
+        else:
+            record.msg = redact_secrets(record.getMessage(), self.settings)
+            record.args = ()
         if record.exc_info:
             record.exc_text = redact_secrets(logging.Formatter().formatException(record.exc_info), self.settings)
             record.exc_info = None

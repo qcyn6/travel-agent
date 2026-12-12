@@ -68,11 +68,10 @@ def _to_model(row: TravelPlanRow) -> SavedTravelPlan:
         id=row.id,
         session_id=row.session_id,
         version=row.version,
-        # Historical demo plans may predate the 1～7 day input boundary. Keep
-        # them readable; new conversation and planning inputs remain strict.
+        # A saved plan keeps its original dates after the trip has passed.
         requirement=TravelRequirement.model_validate(
             row.requirement_json,
-            context={"allow_legacy_days": True},
+            context={"allow_legacy_days": True, "allow_past_dates": True},
         ),
         plan=TravelPlan.model_validate(row.plan_json),
         evaluation=(

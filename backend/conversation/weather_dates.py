@@ -3,9 +3,6 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
-from backend.requirements.dates import resolve_start_date
-
-
 _WEATHER_DAY_NUMBERS = {
     "一": 1,
     "两": 2,
@@ -99,13 +96,4 @@ def requested_weather_dates(message: str, today: date) -> list[date] | None:
     return sorted(explicit_dates) or None
 
 
-def resolve_weather_dates(message: str, today: date) -> list[date]:
-    """Resolve requested forecast dates, defaulting to a single current day."""
-
-    dates = requested_weather_dates(message, today)
-    if dates:
-        return dates
-    return [resolve_start_date(message, reference_date=today) or today]
-
-
-__all__ = ["requested_weather_dates", "resolve_weather_dates"]
+__all__ = ["requested_weather_dates"]

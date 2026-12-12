@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { conversationApi } from '../api'
 import type {
   AttractionReplacementOption,
@@ -11,12 +11,18 @@ import type {
 } from '../types'
 import { fallbackWeatherAdvice } from '../utils/weatherAdvice'
 import DailyRouteMap from './DailyRouteMap.vue'
+import AttractionPhoto from './AttractionPhoto.vue'
 
 const props = defineProps<{ result: TravelPlanResponse; conversationId?: string }>()
 const emit = defineEmits<{ restart: []; revise: []; updateResult: [result: TravelPlanResponse] }>()
 
 const activeDay = ref(1)
 const failedImages = ref<string[]>([])
+const recoveredPhotos = ref<Record<string, string[]>>({})
+const pendingPhotos = ref<string[]>([])
+const attemptedPhotos = new Set<string>()
+const photoControllers = new Set<AbortController>()
+let photoGeneration = 0
 const replacementTarget = ref<{ day: number; poiId: string; name: string } | null>(null)
 const replacementOptions = ref<AttractionReplacementOption[]>([])
 const selectedReplacement = ref('')
@@ -30,6 +36,44 @@ const currentRouteStops = computed(() => [
   ...(currentDay.value.hotel ? [currentDay.value.hotel] : []),
 ])
 const totalAttractions = computed(() => new Set(props.result.plan.itinerary.flatMap((item) => item.attractions.map((attraction) => attraction.poi_id))).size)
+
+async function loadPhotos(poiIds: string[], refresh = false) {
+  const conversationId = props.conversationId
+  if (!conversationId) return
+  const ids = [...new Set(poiIds)].filter((id) => !attemptedPhotos.has(`${id}:${refresh}`)).slice(0, 12)
+  if (!ids.length) return
+  for (const id of ids) attemptedPhotos.add(`${id}:${refresh}`)
+  const generation = photoGeneration
+  const controller = new AbortController()
+  photoControllers.add(controller)
+  pendingPhotos.value = [...new Set([...pendingPhotos.value, ...ids])]
+  try {
+    const result = await conversationApi.photos(conversationId, ids, refresh, controller.signal)
+    if (generation === photoGeneration) recoveredPhotos.value = { ...recoveredPhotos.value, ...result.photos }
+  } catch {
+    // The bundled, explicitly labelled illustration remains visible offline.
+  } finally {
+    photoControllers.delete(controller)
+    if (generation === photoGeneration) pendingPhotos.value = pendingPhotos.value.filter((id) => !ids.includes(id))
+  }
+}
+function loadMissingDayPhotos() {
+  void loadPhotos((currentDay.value?.attractions || []).filter((stop) => !stop.image_url).map((stop) => stop.poi_id))
+}
+watch(() => [props.conversationId, props.result] as const, () => {
+  photoGeneration += 1
+  for (const controller of photoControllers) controller.abort()
+  photoControllers.clear()
+  attemptedPhotos.clear()
+  recoveredPhotos.value = {}
+  pendingPhotos.value = []
+  loadMissingDayPhotos()
+}, { immediate: true })
+watch(() => currentDay.value?.day, loadMissingDayPhotos)
+onBeforeUnmount(() => {
+  photoGeneration += 1
+  for (const controller of photoControllers) controller.abort()
+})
 const visibleCheckTypes = new Set<EvaluationIssue['type']>(['route', 'schedule', 'manual_adjustment', 'review'])
 function genericReviewHint(message: string) {
   const text = message.replace(/\s+/g, '')
@@ -407,18 +451,11 @@ function markImageFailed(poiId: string) {
                   >换一个</button>
                 </div>
                 <div class="attraction-image">
-                  <img
-                    v-if="attraction.image_url && !failedImages.includes(attraction.poi_id)"
-                    :src="attraction.image_url"
-                    :alt="`${attraction.name}景点图片`"
-                    loading="lazy"
-                    referrerpolicy="no-referrer"
-                    @error="markImageFailed(attraction.poi_id)"
-                  />
-                  <div v-else class="attraction-image-placeholder" aria-hidden="true">
-                    <span>{{ String(index + 1).padStart(2, '0') }}</span>
-                    <strong>{{ attraction.name }}</strong>
-                  </div>
+                  <AttractionPhoto :key="`${conversationId}:${attraction.poi_id}`"
+                    :name="attraction.name" :city="attraction.city || currentDay.city"
+                    :sources="[attraction.image_url, ...(recoveredPhotos[attraction.poi_id] || [])].filter((url): url is string => !!url)"
+                    :loading="pendingPhotos.includes(attraction.poi_id)"
+                    @exhausted="loadPhotos([attraction.poi_id], true)" />
                 </div>
                 <p v-if="attraction.description" class="attraction-description">{{ attraction.description }}</p>
                 <small class="attraction-meta-line">游玩时长：{{ attraction.visit_duration_minutes }} 分钟</small>

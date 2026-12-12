@@ -122,9 +122,11 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
 .message-row.user { justify-content: flex-end; }
 .avatar { flex: 0 0 30px; width: 30px; height: 30px; display: grid; place-items: center; background: var(--deep); color: #e5c38a; border-radius: 10px 10px 10px 2px; font-family: 'Noto Serif SC', serif; font-size: 12px; }
 .message-body { display: flex; min-width: 0; max-width: min(86%, 720px); flex-direction: column; gap: 10px; }
+.message-body--with-card { width: min(100%, 620px); }
 .message-row.user .message-body { align-items: flex-end; max-width: 78%; }
 .message-bubble { max-width: 78%; background: #fff; color: #314f4b; border-radius: 4px 16px 16px 16px; padding: 11px 14px; line-height: 1.7; font-size: 14px; box-shadow: 0 5px 18px rgba(27,69,61,.055); white-space: pre-wrap; }
 .message-body .message-bubble { max-width: 100%; }
+.message-body--with-card .message-bubble { align-self: flex-start; }
 .user .message-bubble { color: white; background: var(--green); border-radius: 16px 4px 16px 16px; }
 .weather-calendar-card { display: flex; flex-direction: column; overflow: hidden; border: 1px solid #d8e7df; border-radius: 18px; background: linear-gradient(135deg, #fbfdf9, #edf6f0); box-shadow: 0 9px 24px rgba(38, 79, 65, .08); }
 .weather-calendar-entry { display: grid; grid-template-columns: 92px minmax(0, 1fr); min-width: 0; }

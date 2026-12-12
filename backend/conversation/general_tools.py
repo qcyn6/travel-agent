@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import re
 from collections.abc import Mapping
 from datetime import date, timedelta
 
 from backend.amap_mcp import AmapMcpAPIError, AmapMcpClient, AmapMcpConfigurationError
 from backend.cache import build_cache
 from backend.conversation.tool_results import tool_result
+from backend.database.catalog import CITY_ALIASES
+from backend.destination.repository import canonical_city_name
 from backend.models.general_chat import GeneralIntentDecision
 from backend.models.travel_plan import AttractionStop
 from backend.requirements.dates import format_date_zh
@@ -18,6 +21,7 @@ from backend.weather import QWeatherAPIError, QWeatherClient, QWeatherConfigurat
 
 
 logger = logging.getLogger(__name__)
+_BROAD_GEOCODE_LEVELS = {"国家", "省", "市", "区县", "乡镇", "村庄", "开发区", "热点商圈"}
 
 
 class PlaceClarificationError(ValueError):
@@ -33,6 +37,13 @@ class AmapMcpPlaceResolver:
         self.max_attempts = max(1, min(max_attempts, 2))
 
     async def resolve(self, name: str, *, city: str | None = None) -> AttractionStop | None:
+        if city:
+            try:
+                poi = await self._search_named_place(name, city)
+            except AmapMcpAPIError:
+                poi = None
+            if poi is not None:
+                return poi
         arguments = {"address": name}
         if city:
             arguments["city"] = city
@@ -57,13 +68,19 @@ class AmapMcpPlaceResolver:
             geocodes = payload.get("results")
         if not isinstance(geocodes, list) or not geocodes:
             return None
-        candidates = [item for item in geocodes if isinstance(item, Mapping)
-                      and _valid_coordinates(_coordinates(item.get("location"))) is not None]
+        candidates = [
+            item for item in geocodes if isinstance(item, Mapping)
+            and _valid_coordinates(_coordinates(item.get("location"))) is not None
+            and (not city or (
+                _place_is_in_city(item, city)
+                and _text(item.get("level")) not in _BROAD_GEOCODE_LEVELS
+            ))
+        ]
         if len(candidates) > 1:
             raise PlaceClarificationError(f"“{name}”匹配到多个位置，请补充城市、区县或具体地址。")
-        item = geocodes[0]
-        if not isinstance(item, Mapping):
+        if not candidates:
             return None
+        item = candidates[0]
         coordinates = _valid_coordinates(_coordinates(item.get("location")))
         if coordinates is None:
             return None
@@ -76,7 +93,7 @@ class AmapMcpPlaceResolver:
             or "未知城市"
         )
         return AttractionStop(
-            poi_id=f"general:{name}",
+            poi_id=f"general:{city}:{name}" if city else f"general:{name}",
             name=(
                 _text(item.get("formatted_address"))
                 or _text(item.get("name"))
@@ -87,6 +104,42 @@ class AmapMcpPlaceResolver:
             longitude=longitude,
             latitude=latitude,
         )
+
+    async def _search_named_place(self, name: str, city: str) -> AttractionStop | None:
+        """Prefer a verified POI over a broad geocoding match for a scoped place."""
+        keyword = _without_trailing_city(name)
+        requested = _place_name_key(keyword)
+        if not requested:
+            return None
+        async with self.client.session_scope():
+            payload = await self.client.call_tool(
+                "maps_text_search", {"keywords": keyword, "city": city, "citylimit": True},
+                operation="route_place_search",
+            )
+            raw_pois = payload.get("pois")
+            if not isinstance(raw_pois, list):
+                return None
+            matches = []
+            for raw in raw_pois:
+                if not isinstance(raw, Mapping):
+                    continue
+                label, poi_id = _text(raw.get("name")), _text(raw.get("id"))
+                key = _place_name_key(label or "")
+                if poi_id and (requested in key or (len(key) >= 3 and key in requested)):
+                    matches.append((key != requested, poi_id, label))
+            # Keep provider rank for non-exact matches, and use the detail's
+            # own city and coordinates rather than trusting the search hint.
+            for _, poi_id, label in sorted(matches, key=lambda match: match[0])[:3]:
+                detail = _detail_record(await self.client.call_tool(
+                    "maps_search_detail", {"id": poi_id}, operation="route_place_detail",
+                ))
+                location = _valid_coordinates(_coordinates(detail.get("location")))
+                if location is not None and _place_is_in_city(detail, city):
+                    return AttractionStop(
+                        poi_id=poi_id, name=_text(detail.get("name")) or label or name, city=city,
+                        longitude=location[0], latitude=location[1],
+                    )
+        return None
 
     async def search_nearby(
         self,
@@ -212,7 +265,7 @@ class GeneralTravelToolService:
         self.place_resolver = place_resolver
         self.weather_client = weather_client
         self.today_provider = today_provider
-        self._resolved_places: dict[str, AttractionStop] = {}
+        self._resolved_places: dict[tuple[str, str | None], AttractionStop] = {}
         self.last_card: dict[str, object] | None = None
         self.last_tool_result: dict[str, object] | None = None
 
@@ -375,8 +428,12 @@ class GeneralTravelToolService:
                 missing_fields=["origin", "destination"],
             )
         try:
-            origin = await self._resolve_place(decision.origin)
-            destination = await self._resolve_place(decision.destination)
+            origin_city = _place_city_hint(decision.origin) or decision.origin_city
+            origin = await self._resolve_place(decision.origin, city=origin_city)
+            destination_city = _place_city_hint(decision.destination) or decision.destination_city
+            if not destination_city and origin is not None and origin.city in CITY_ALIASES:
+                destination_city = origin.city
+            destination = await self._resolve_place(decision.destination, city=destination_city)
         except PlaceClarificationError as exc:
             return self._record_result("needs_clarification", str(exc), missing_fields=["specific_place"])
         except Exception as exc:  # noqa: BLE001 - return safe status to the Agent
@@ -585,21 +642,22 @@ class GeneralTravelToolService:
         message = heading + "\n" + "\n".join(summaries)
         return self._record_result("ok", message, data=data)
 
-    async def _resolve_place(self, name: str) -> AttractionStop | None:
-        key = name.strip()
+    async def _resolve_place(self, name: str, *, city: str | None = None) -> AttractionStop | None:
+        scoped_city = canonical_city_name(city) if city else None
+        key = (name.strip(), scoped_city)
         if key in self._resolved_places:
             return self._resolved_places[key]
-        place = await self._resolve_place_uncached(key)
+        place = await self._resolve_place_uncached(key[0], city=scoped_city)
         if place is not None:
             self._resolved_places[key] = place
         return place
 
-    async def _resolve_place_uncached(self, name: str) -> AttractionStop | None:
+    async def _resolve_place_uncached(self, name: str, *, city: str | None = None) -> AttractionStop | None:
         if self.catalog_repository.find_city(name) is not None:
             raise PlaceClarificationError(f"“{name}”是城市范围，请指定车站、景点入口或具体地址。")
         candidate_query = getattr(self.attraction_repository, "find_place_candidates", None)
         if callable(candidate_query):
-            candidates = candidate_query(name)
+            candidates = candidate_query(name, city=city) if city else candidate_query(name)
             exact = [(poi, city) for poi, city in candidates if name.strip() in {
                 poi.name, city.name + poi.name, city.name.removesuffix('市') + poi.name,
             }]
@@ -613,12 +671,12 @@ class GeneralTravelToolService:
         else:
             local = self.attraction_repository.find_place(name)
         if local is not None:
-            attraction, city = local
-            if attraction.longitude is not None and attraction.latitude is not None:
+            attraction, locality = local
+            if (not city or locality.name == city) and attraction.longitude is not None and attraction.latitude is not None:
                 return AttractionStop(
                     poi_id=attraction.poi_id,
                     name=attraction.name,
-                    city=city.name,
+                    city=locality.name,
                     category=attraction.category,
                     description=attraction.description,
                     longitude=attraction.longitude,
@@ -626,7 +684,9 @@ class GeneralTravelToolService:
                     visit_duration_minutes=attraction.visit_duration_minutes,
                 )
         if self.place_resolver is not None:
-            return await self.place_resolver.resolve(name)
+            place = await self.place_resolver.resolve(name, city=city) if city else await self.place_resolver.resolve(name)
+            if place is not None and (not city or canonical_city_name(place.city) == city):
+                return place
         return None
 
 
@@ -678,6 +738,35 @@ def build_general_travel_tools(session, settings) -> GeneralTravelToolService:
         place_resolver=place_resolver,
         weather_client=weather_client,
     )
+
+
+def _place_city_hint(name: str) -> str | None:
+    name = name.strip()
+    for qualifier in reversed(re.findall(r"[（(]([^（）()]+)[）)]", name)):
+        if qualifier in CITY_ALIASES:
+            return CITY_ALIASES[qualifier][0]
+    for length in range(min(12, len(name) - 1), 1, -1):
+        alias = name[:length]
+        city = CITY_ALIASES.get(alias)
+        # A road named after another city is not a city qualifier.
+        if city and (alias == city[0] or not name[length:].startswith(("路", "街", "大道", "大街"))):
+            return city[0]
+    return None
+
+
+def _place_is_in_city(record: Mapping[str, object], city: str) -> bool:
+    reported = _text(record.get("city")) or _text(record.get("cityname")) or _text(record.get("province"))
+    return bool(reported and canonical_city_name(reported) == city)
+
+
+def _place_name_key(value: str) -> str:
+    value = _without_trailing_city(value)
+    value = value.replace("风景名胜区", "").replace("风景区", "").replace("火车站", "站")
+    return re.sub(r"[\s()（）·\-—]", "", value).casefold()
+
+
+def _without_trailing_city(value: str) -> str:
+    return re.sub(r"[（(]([^（）()]+)[）)]\s*$", lambda m: "" if m[1] in CITY_ALIASES else m[0], value).strip()
 
 
 def _coordinates(value: object) -> tuple[float, float] | None:

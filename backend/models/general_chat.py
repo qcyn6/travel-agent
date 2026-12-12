@@ -37,6 +37,8 @@ class GeneralIntentDecision(BaseModel):
     need_retrieval: bool = False
     origin: str | None = None
     destination: str | None = None
+    origin_city: str | None = None
+    destination_city: str | None = None
     city: str | None = None
     nearby_center: str | None = None
     nearby_category: str | None = None

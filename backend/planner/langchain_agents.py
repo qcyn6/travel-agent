@@ -11,113 +11,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from langchain.agents import create_agent
 from langchain_openai import ChatOpenAI
 
-from backend.attractions.dedupe import dedupe_attractions
-from backend.models.city_stay import CityStay
-from backend.models.itinerary import CityPlan
-from backend.models.planning import PlanningCandidate
 from backend.models.requirement import TravelRequirement
 from backend.models.travel_plan import TravelPlan
 from backend.models.weather import DailyWeatherAdvice
 from backend.observability import observe_external_request
-from backend.planner.city import CityPlanningError, DeepSeekCityPlanner
-
-
-class LangChainCityNarrationAgent:
-    """Generate city-day descriptions without owning attraction selection."""
-
-    def __init__(
-        self,
-        api_key: str | None,
-        *,
-        base_url: str,
-        model: str,
-        timeout_seconds: float = 45.0,
-        max_retries: int = 2,
-        validate_candidates: bool = True,
-        agent: Any | None = None,
-    ):
-        self.api_key = api_key
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self.timeout_seconds = timeout_seconds
-        self.max_retries = max(1, int(max_retries))
-        self.validate_candidates = bool(validate_candidates)
-        self.agent = agent or self._build_agent()
-
-    def _build_agent(self):
-        if not self.api_key:
-            return None
-        llm = ChatOpenAI(
-            api_key=self.api_key,
-            base_url=self.base_url,
-            model=self.model,
-            temperature=0.2,
-            timeout=self.timeout_seconds,
-            max_retries=0,
-            max_tokens=1800,
-            extra_body={"thinking": {"type": "disabled"}},
-        )
-        return create_agent(
-            model=llm,
-            tools=[],
-            system_prompt=(
-                "你是严谨的城市旅游行程文案 Agent。只能依据给定候选景点生成每日说明，"
-                "不得编造景点、城市、时间或路线事实。"
-            ),
-            response_format=CityPlan,
-            name="city_narration_agent",
-        )
-
-    async def plan(
-        self,
-        *,
-        city_stay: CityStay,
-        requirement: TravelRequirement,
-        candidates: list[PlanningCandidate],
-    ) -> CityPlan:
-        if self.agent is None:
-            raise CityPlanningError("未配置 LLM_API_KEY")
-        candidates = dedupe_attractions(candidates)
-        prompt = self._build_prompt(city_stay, requirement, candidates)
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries):
-            try:
-                async with observe_external_request("deepseek", "city_planning_agent"):
-                    result = await self.agent.ainvoke(
-                        {"messages": [{"role": "user", "content": prompt}]}
-                    )
-                plan = result.get("structured_response") if isinstance(result, dict) else None
-                if not isinstance(plan, CityPlan):
-                    plan = CityPlan.model_validate(plan)
-                if self.validate_candidates:
-                    DeepSeekCityPlanner._validate_plan(plan, city_stay, candidates)
-                return plan
-            except Exception as exc:
-                last_error = exc
-                if attempt + 1 < self.max_retries:
-                    await asyncio.sleep(0.2 * (2**attempt))
-        raise CityPlanningError("LangChain 城市规划 Agent 返回结果不可用") from last_error
-
-    @staticmethod
-    def _build_prompt(
-        city_stay: CityStay,
-        requirement: TravelRequirement,
-        candidates: list[PlanningCandidate],
-    ) -> str:
-        candidate_text = "\n".join(
-            f"- {item.name}（{item.category or '未知分类'}）：{item.description}"
-            f"；游玩时长：{item.visit_duration_minutes}分钟"
-            for item in candidates
-        )
-        return (
-            f"请为 {city_stay.city} 生成 {city_stay.days} 天游览计划说明。\n"
-            f"用户兴趣：{'、'.join(requirement.interests) or '未指定'}\n"
-            f"体验偏好：{requirement.preference_text or '未指定'}\n\n"
-            f"只能使用以下候选景点，不得编造名称：\n{candidate_text}\n\n"
-            "要求：days 数组必须严格覆盖 Day 1 到最后一天；景点尽量不重复；"
-            "候选景点已经按用户兴趣匹配度排序，优先使用前面的高匹配候选；"
-            "每天安排数量合理；description 简要说明当天主题和安排逻辑。"
-        )
 
 
 class DailyPlanDescription(BaseModel):
@@ -381,16 +278,10 @@ class LangChainItineraryEnhancementAgent:
         return {"itinerary": itinerary}
 
 
-# Backward-compatible name for callers that still refer to the review-only role.
-LangChainPlanReviewAgent = LangChainItineraryEnhancementAgent
-
-
 __all__ = [
     "AttractionDescription",
     "DailyPlanDescription",
-    "LangChainCityNarrationAgent",
     "LangChainItineraryEnhancementAgent",
-    "LangChainPlanReviewAgent",
     "PlanReviewIssue",
     "PlanReviewResult",
 ]

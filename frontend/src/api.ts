@@ -89,6 +89,11 @@ export const conversationApi = {
   get: (id: string) => jsonRequest<Conversation>(`/conversations/${id}`),
   remove: (id: string) => jsonRequest<void>(`/conversations/${id}`, { method: 'DELETE' }),
   listPlans: (id: string) => jsonRequest<SavedTravelPlan[]>(`/conversations/${id}/plans`),
+  photos: (id: string, poiIds: string[], refresh = false, signal?: AbortSignal) =>
+    jsonRequest<{ photos: Record<string, string[]> }>(
+      `/conversations/${encodeURIComponent(id)}/plans/photos`,
+      { method: 'POST', body: JSON.stringify({ poi_ids: poiIds, refresh }), signal },
+    ),
   planningState: (id: string) => jsonRequest<{
     job_id: string
     status: 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'

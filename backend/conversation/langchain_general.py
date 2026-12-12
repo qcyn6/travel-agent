@@ -20,8 +20,9 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from backend.conversation.general_tools import GeneralTravelToolService
 from backend.conversation.responder import ConversationResponseError
+from backend.conversation.tool_cards import normalize_tool_card
 from backend.conversation.weather_dates import requested_weather_dates
-from backend.conversation.tool_results import ReActToolCallGuard, tool_result
+from backend.conversation.tool_results import ReActToolCallGuard, tool_json, tool_result
 from backend.models.general_chat import GeneralIntentDecision
 from backend.models.route import RouteMode
 from backend.observability import observe_external_request
@@ -41,7 +42,9 @@ _GENERAL_SYSTEM_PROMPT = """
 1. 用户明确询问从一个地点到另一个地点怎么走、距离、耗时或交通方式时，调用 amap_route。
 2. 用户明确询问某个城市某个日期的天气、气温、降雨或风力时，调用 qweather_forecast。
    多日期必须一次传入完整 dates 数组；“未来N天”默认从明天开始，不含今天，除非用户明确说包括今天。
-3. 用户询问某个明确地点附近的厕所、停车场、地铁站、药店、餐饮等时，调用 amap_nearby_search；不要假装知道用户的实时位置。
+3. 用户询问某个明确地点附近的酒店、餐饮、厕所、停车场、地铁站、药店等时，调用 amap_nearby_search；不要假装知道用户的实时位置。
+   同一地点问了多种服务，使用一次调用的 categories 数组传入全部类别，例如“外滩附近的酒店和饭店”传 ["酒店", "餐饮"]。
+   按类别说明查询结果。某类查询失败且允许重试时只补查该类；没有查到结果时，如实说明该类在查询范围内没有结果。
 4. 只有用户询问旅行注意事项、行前准备、证件、安全、高原、徒步、海边、冬季或类似旅行主题时，才调用 travel_guide_search。
 5. 省份、城市、景点的介绍、历史、特色、景观和美食问题不要调用 travel_guide_search。
 6. 不要编造路线距离、耗时或天气；不要在回答中出现“数据来源”、供应商名称或来源标签。
@@ -50,6 +53,7 @@ _GENERAL_SYSTEM_PROMPT = """
 9. “未来N天”“接下来N天”默认从明天开始，不包含今天；只有用户明确说“包括今天”时才包含今天。
 10. 较早对话摘要只用于理解用户明确表达过的偏好和指代；只有用户明确承接当前会话最近一条路线（如“那开车呢”“换成步行”）时，才沿用其起终点重新查询。天气追问仅在明确承接同一城市时沿用城市，且必须重新查询，绝不复用旧预报。
 11. 对大型景区的路线或附近搜索，若用户没说明入口或区域且会明显影响结果，先询问具体位置。查询同名地点时不得擅自选择城市；附近距离是直线距离，不可当作步行路程。
+12. 用户补充景区内地点时，沿用已经确认的城市和出发点。跨城路线分别传起终点城市。只切换交通方式时复用已确认的地点名称，不要为了查询不同方式改写起终点。
 
 所有工具均由 Agent 根据本轮对话自主选择；知识库检索不得受关键词规则器预先限制。
 
@@ -72,6 +76,8 @@ class _RouteToolInput(BaseModel):
 
     origin: str = Field(description="路线出发地点")
     destination: str = Field(description="路线目的地")
+    origin_city: str | None = Field(default=None, description="用户提到或上下文已明确的出发城市")
+    destination_city: str | None = Field(default=None, description="用户提到或上下文已明确的目的地城市")
     route_mode: RouteMode = Field(default="transit", description="walking、transit 或 driving")
 
 
@@ -93,7 +99,12 @@ class _NearbyToolInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     center: str = Field(description="附近搜索的明确地标、景点、车站或商圈")
-    category: str = Field(description="要查找的服务类别，如厕所、停车场、地铁站、药店或餐饮")
+    categories: list[str] = Field(
+        default_factory=list,
+        max_length=ReActToolCallGuard.max_calls,
+        description='同一地点要查的服务类别，逐项填写，例如 ["酒店", "餐饮"]；单查一类时也使用数组',
+    )
+    category: str | None = Field(default=None, description="旧调用使用的单个服务类别")
 
 
 class _GuideToolInput(BaseModel):
@@ -138,7 +149,10 @@ class LangChainGeneralTravelTools:
         self.nearby_tool = StructuredTool.from_function(
             coroutine=self._nearby,
             name="amap_nearby_search",
-            description="按用户明确提供的地标查附近厕所、停车场、地铁站、药店或餐饮。不得臆测用户当前位置。",
+            description=(
+                "按用户明确提供的地标查附近酒店、餐饮、厕所、停车场、地铁站或药店等服务。"
+                "同一地标的多个类别通过 categories 数组分别查询。"
+            ),
             args_schema=_NearbyToolInput,
         )
 
@@ -167,6 +181,8 @@ class LangChainGeneralTravelTools:
                     "origin": decision.origin,
                     "destination": decision.destination,
                     "route_mode": decision.route_mode,
+                    "origin_city": decision.origin_city,
+                    "destination_city": decision.destination_city,
                 }
             )
         if decision.includes("weather"):
@@ -191,7 +207,10 @@ class LangChainGeneralTravelTools:
             )
         return None
 
-    async def _route(self, *, origin: str, destination: str, route_mode: RouteMode) -> str:
+    async def _route(
+        self, *, origin: str, destination: str, route_mode: RouteMode,
+        origin_city: str | None = None, destination_city: str | None = None,
+    ) -> str:
         async def operation():
             message = await self.service.query_route(
                 GeneralIntentDecision(
@@ -199,6 +218,8 @@ class LangChainGeneralTravelTools:
                     intents=["route"],
                     origin=origin,
                     destination=destination,
+                    origin_city=origin_city,
+                    destination_city=destination_city,
                     route_mode=route_mode,
                 )
             )
@@ -209,7 +230,8 @@ class LangChainGeneralTravelTools:
 
         return await self.invoke_guarded(
             "amap_route",
-            {"origin": origin, "destination": destination, "route_mode": route_mode},
+            {"origin": origin, "destination": destination, "route_mode": route_mode,
+             "origin_city": origin_city, "destination_city": destination_city},
             operation,
         )
 
@@ -247,7 +269,35 @@ class LangChainGeneralTravelTools:
 
         return await self.invoke_guarded("qweather_forecast", arguments, operation)
 
-    async def _nearby(self, *, center: str, category: str) -> str:
+    async def _nearby(
+        self, *, center: str, categories: list[str] | None = None, category: str | None = None,
+    ) -> str:
+        requested = categories or [category or ""]
+        names = list(dict.fromkeys(name.strip() for name in requested if name.strip()))
+        if len(names) <= 1:
+            return await self._query_nearby_category(center, names[0] if names else "")
+
+        results = []
+        for name in names:
+            response = await self._query_nearby_category(center, name)
+            result = json.loads(response)
+            if result["status"] == "needs_clarification":
+                # Every category uses the same center; resolve it before searching again.
+                return response
+            results.append({**result, "category": name})
+
+        statuses = {item["status"] for item in results}
+        status = results[0]["status"]
+        if "ok" in statuses and len(statuses) > 1:
+            status = "partial"
+        return tool_json(tool_result(
+            status,
+            "\n\n".join(f"{item['category']}：{item['message']}" for item in results),
+            data={"results": results},
+            retryable=any(item["retryable"] for item in results),
+        ))
+
+    async def _query_nearby_category(self, center: str, category: str) -> str:
         async def operation():
             message = await self.service.query_nearby(
                 GeneralIntentDecision(
@@ -305,8 +355,10 @@ class LangChainGeneralTravelTools:
                 self._cards[self._cards.index(existing)] = weather_card
             else:
                 self._cards.append(weather_card)
+        elif card_type == "route":
+            self._cards.append(card)
         else:
-            payload_key = "route" if card_type == "route" else "nearby"
+            payload_key = "nearby"
             identity = json.dumps(card.get(payload_key), ensure_ascii=False, sort_keys=True, default=str)
             existing_index = next(
                 (
@@ -326,10 +378,7 @@ class LangChainGeneralTravelTools:
         ]
         order = {"weather": 0, "route": 1, "nearby": 2}
         clean_cards.sort(key=lambda item: order[item['type']])
-        if len(clean_cards) == 1:
-            self.last_card = clean_cards[0]
-        else:
-            self.last_card = {"type": "collection", "cards": clean_cards}
+        self.last_card = normalize_tool_card({"type": "collection", "cards": clean_cards})
 
 
 class LangChainGuideRetriever(BaseRetriever):

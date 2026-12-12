@@ -5,6 +5,7 @@ from fastapi import Depends
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from backend.conversation.tool_cards import normalize_tool_card, route_card_key
 from backend.database import get_db
 from backend.database.tables import GeneralConversationRow
 from backend.models.conversation import (
@@ -108,8 +109,9 @@ class GeneralConversationRepository:
             return 0
         messages = list(locked.messages or [])
         message = {"role": role, "content": content}
-        if card is not None:
-            message["card"] = card
+        normalized_card = normalize_tool_card(card)
+        if normalized_card is not None:
+            message["card"] = normalized_card
         messages.append(message)
         locked.messages = messages
         if role == "user" and locked.title == DEFAULT_GENERAL_CONVERSATION_TITLE:
@@ -137,43 +139,24 @@ class GeneralConversationRepository:
             return False
         messages = list(locked.messages or [])
         index = sequence_number - 1
-        existing_card = messages[index].get("card") if index < len(messages) else None
         if index >= len(messages) or messages[index].get("role") != "assistant":
             return False
+        existing_card = normalize_tool_card(messages[index].get("card"))
         if not isinstance(existing_card, dict):
             return False
-        updated_card: dict[str, object] | None = None
-        if existing_card.get("type") == "route":
-            updated_card = card
-        elif existing_card.get("type") == "collection":
-            cards = existing_card.get("cards")
-            new_route_card = card.get("route")
-            if not isinstance(cards, list) or not isinstance(new_route_card, dict):
-                return False
-            candidates = [
-                (position, item)
-                for position, item in enumerate(cards)
-                if isinstance(item, dict) and item.get("type") == "route"
-            ]
-            new_origin = new_route_card.get("origin_poi_id")
-            new_destination = new_route_card.get("destination_poi_id")
-            matched_position = next(
-                (
-                    position
-                    for position, item in candidates
-                    if isinstance(item.get("route"), dict)
-                    and item["route"].get("origin_poi_id") == new_origin
-                    and item["route"].get("destination_poi_id") == new_destination
-                ),
-                candidates[0][0] if len(candidates) == 1 else None,
-            )
-            if matched_position is None:
-                return False
-            updated_cards = list(cards)
-            updated_cards[matched_position] = card
-            updated_card = {**existing_card, "cards": updated_cards}
+        key = route_card_key(card)
+        collection = existing_card.get("type") == "collection"
+        cards = existing_card.get("cards") if collection else [existing_card]
+        if key is None or not isinstance(cards, list):
+            return False
+        updated_cards = list(cards)
+        for index_in_card, item in enumerate(cards):
+            if isinstance(item, dict) and route_card_key(item) == key:
+                updated_cards[index_in_card] = card
+                break
         else:
             return False
+        updated_card = {**existing_card, "cards": updated_cards} if collection else card
         updated_message = dict(messages[index])
         updated_message["card"] = updated_card
         if _ROUTE_SUMMARY_PATTERN.fullmatch(str(updated_message.get("content", ""))):
@@ -217,7 +200,7 @@ class GeneralConversationRepository:
                 sequence_number=index,
                 role=item["role"],
                 content=item["content"],
-                card=item.get("card"),
+                card=normalize_tool_card(item.get("card")),
                 created_at=timestamp,
             )
             for index, item in enumerate(row.messages or [], start=1)

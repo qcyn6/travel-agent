@@ -1,5 +1,4 @@
 from backend.models.attraction import AttractionKnowledgeState, AttractionPOI, KnowledgeStatus
-from backend.models.catalog import City, Province
 from backend.models.city_stay import CityStay
 from backend.models.conversation import (
     ChatMessageRequest,
@@ -52,7 +51,6 @@ __all__ = [
     "AttractionReplacementOption",
     "AttractionReplacementPreview",
     "AttractionReplacementRequest",
-    "City",
     "CityStay",
     "HotelStay",
     "CityPlan",
@@ -77,12 +75,9 @@ __all__ = [
     "EvaluationIssue",
     "EvaluationResult",
     "KnowledgeStatus",
-    "OpeningHours",
-    "OpeningPeriod",
     "IndexBuildResult",
     "HybridSearchRequest",
     "HybridSearchResult",
-    "Province",
     "RequirementConfirmation",
     "RequirementDraft",
     "RequirementDraftPatch",
